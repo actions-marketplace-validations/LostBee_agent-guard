@@ -1,6 +1,11 @@
 import type { Confidence, DetectContext, RuleDefinition, Severity, SourceKind } from '../types.js';
 import { isHexString, shannonEntropy } from './entropy.js';
-import { hasInlineIgnore, isEnvVarOrTemplateRef, isLikelyFalsePositive } from './filters.js';
+import {
+  containsPlaceholderVocabulary,
+  hasInlineIgnore,
+  isEnvVarOrTemplateRef,
+  isLikelyFalsePositive,
+} from './filters.js';
 
 export interface SecretMatch {
   start: number; // 0-based inclusive
@@ -122,6 +127,9 @@ function isObviousDbPasswordPlaceholder(pass: string): boolean {
   if (/^\*+$/.test(trimmed) || trimmed.includes('...')) {
     return true;
   }
+  if (containsPlaceholderVocabulary(trimmed, { isProviderSpecific: true })) {
+    return true;
+  }
   const lower = trimmed.toLowerCase();
   for (const term of OBVIOUS_DB_PLACEHOLDER_TERMS) {
     if (lower.includes(term)) {
@@ -167,11 +175,14 @@ const BENIGN_KEY_SUFFIX_RE =
 const BENIGN_KEY_CAMEL_SUFFIX_RE =
   /(?:Url|Uri|Endpoint|Path|File|Dir|Directory|Name|Ref|Env|Var|Variable|Header|Type|Format|Length|Len|Count|Timeout|Ttl|Expiry|Expires|Label|Prompt|Hint|Desc|Description|Placeholder|Pattern|Regex|Schema|Field|Column|Prefix|Suffix|Version|Mode|Alg|Algorithm|Issuer|Audience|Scope|Scopes|Enabled|Disabled|Required|Optional|Provider|Driver|Strategy|Policy)$/;
 
-const NON_SECRET_KEY_WORDS_RE = /(?:tokenizer|max[_-]?tokens|num[_-]?tokens|token[_-]?count)/i;
+const NON_SECRET_KEY_WORDS_RE =
+  /(?:tokenizer|(?:max|min|num|total|input|output|prompt|completion|context|cached|estimated|used|remaining|avg|average|billable|reasoning)[_-]?tokens(?:$|[^A-Za-z])|tokens?[_-]?(?:count|limit|budget|usage|used|estimate|estimated|remaining|per[_-]?(?:sec|second|min|minute)))/i;
 
 const URL_OR_PATH_VALUE_RE = /^(?:https?:\/\/|mailto:|\/|\.\/|\.\.\/|[A-Za-z]:\\)/i;
-const DOTTED_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$/;
-const SOURCE_CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|rb|php|cs|cpp|c|swift|kt)$/i;
+const DOTTED_IDENTIFIER_RE =
+  /^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\?\.|!\.|\.|::|->)[A-Za-z_$][A-Za-z0-9_$]*)+$/;
+const SOURCE_CODE_EXT_RE =
+  /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|astro|vue|svelte|mdx|py|go|rs|java|rb|php|cs|cpp|cc|cxx|c|h|hpp|swift|kt|kts|scala|dart|ex|exs|lua|zig)$/i;
 const TEMPLATE_INTERP_RE = /\$\{[^}]+\}/;
 
 export function deriveEnvVarName(rawKey: string, fallback = 'API_TOKEN'): string {
@@ -305,7 +316,16 @@ const CLI_FLAG_RE =
 const CLI_HEADER_FLAG_RE =
   /(?:^|[\s(\[;,])(?:-H|--header)(?:=|\s+)(?:\\?["'])\s*(X-API-Key|X-Auth-Token|Api-Key|Authorization)\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?([^\s"'`\\)\]}]+)\s*(?:\\?["'])/gi;
 const GENERIC_SECRET_ASSIGN_RE =
-  /(?<![A-Za-z0-9_])([A-Za-z0-9_.-]{0,40}(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|AUTH[_-]?KEY|CLIENT[_-]?SECRET|SIGNING[_-]?SECRET|ENCRYPTION[_-]?KEY|WEBHOOK[_-]?SECRET)[A-Za-z0-9_.-]{0,30})(?:\\?["'])?\s*(?:=|:)\s*(?:\\?"([^"\\\r\n]{16,})\\?"|'([^'\\\r\n]{16,})'|`([^`\\\r\n]{16,})`|([^\s"'`\\,;()\[\]{}<>]{16,}))/gi;
+  /(?<![A-Za-z0-9_])([A-Za-z0-9_.-]{0,40}(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|AUTH[_-]?KEY|CLIENT[_-]?SECRET|SIGNING[_-]?SECRET|ENCRYPTION[_-]?KEY|WEBHOOK[_-]?SECRET)[A-Za-z0-9_.-]{0,30})(?:\\?["'])?\s*(?:=|:)\s*(?:\\?"([^"\\\r\n]{16,})\\?"|'([^'\\\r\n]{16,})'|`([^`\\\r\n]{16,})`|([^\s"'`\\,;()\[\]{}<>]{16,}))/gi;
+
+const PASSWORD_KEY_RE = /(?:^|[_.-])(?:PASSWORD|PASSWD|PASSPHRASE)(?:$|[_.-])/i;
+
+function isPasswordNamedKey(keyName: string): boolean {
+  const normalized = keyName
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2');
+  return PASSWORD_KEY_RE.test(normalized);
+}
 
 export const SECRET_DETECTOR_RULES: readonly SecretDetectorRule[] = [
   {
@@ -981,7 +1001,15 @@ export const SECRET_DETECTOR_RULES: readonly SecretDetectorRule[] = [
         if (val.startsWith('--') || (separator.trim().length === 0 && val.startsWith('-'))) {
           continue;
         }
-        if (isLikelyFalsePositive(val, { line, filePath: context.filePath, isProviderSpecific: false })) {
+        const allowWordSlug = isPasswordNamedKey(flagName) && !context.isExampleFile;
+        if (
+          isLikelyFalsePositive(val, {
+            line,
+            filePath: context.filePath,
+            isProviderSpecific: false,
+            allowWordSlug,
+          })
+        ) {
           continue;
         }
         if (shannonEntropy(val) < 3.2) {
@@ -1088,7 +1116,15 @@ export const SECRET_DETECTOR_RULES: readonly SecretDetectorRule[] = [
           }
         }
 
-        if (isLikelyFalsePositive(val, { line, filePath: context.filePath, isProviderSpecific: false })) {
+        const allowWordSlug = isPasswordNamedKey(keyName) && !context.isExampleFile;
+        if (
+          isLikelyFalsePositive(val, {
+            line,
+            filePath: context.filePath,
+            isProviderSpecific: false,
+            allowWordSlug,
+          })
+        ) {
           continue;
         }
 

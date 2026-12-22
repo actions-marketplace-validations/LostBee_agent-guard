@@ -192,6 +192,8 @@ export async function fix(options: FixOptions): Promise<FixResult> {
     const preScan = await scan({
       targetPath: rootPath,
       global: options.global,
+      noTranscripts: true,
+      noShellHistory: true,
       homeDir: options.homeDir,
       env: options.env,
     });

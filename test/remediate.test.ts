@@ -387,6 +387,37 @@ describe('fix remediation', () => {
       tmp.cleanup();
     }
   });
+
+  it('fix --global skips shell history (~/.zsh_history and ~/.zsh_sessions/*.history) without inflating skippedFindings', async () => {
+    const project = createTempDir();
+    const home = createTempDir('agent-guard-history-home-');
+    try {
+      const key1 = SYNTHETIC.anthropicKey();
+      const key2 = SYNTHETIC.githubToken();
+      home.write(
+        '.zsh_history',
+        `: 1700000000:0;curl -H "x-api-key: ${key1}" https://api.anthropic.com/v1/messages\n`,
+      );
+      home.write('.zsh_sessions/SESSION1.history', `GITHUB_TOKEN=${key2} gh auth status\n`);
+
+      const res = await fix({
+        targetPath: project.dir,
+        global: true,
+        dryRun: true,
+        homeDir: home.dir,
+        env: {},
+      });
+      assert.equal(res.actions.length, 0, `Expected 0 actions, got: ${JSON.stringify(res.actions)}`);
+      assert.equal(
+        res.skippedFindings,
+        0,
+        `Expected skippedFindings === 0 when secrets exist only in shell history, got ${res.skippedFindings}`,
+      );
+    } finally {
+      project.cleanup();
+      home.cleanup();
+    }
+  });
 });
 
 describe('harden', () => {
@@ -489,6 +520,39 @@ describe('harden', () => {
       tmp.cleanup();
     }
   });
+
+  it('harden treats AGENTS.md as cross-agent (not Codex-only) and denies custom .env.* files', async () => {
+    const tmp = createTempDir();
+    try {
+      tmp.write('AGENTS.md', '# Agents\n');
+      tmp.write('.env.hetzner', 'HETZNER_TOKEN=dummy\n');
+      tmp.write('.env.mail-credentials', 'SMTP_PASS=dummy\n');
+      tmp.write('.env.example', 'HETZNER_TOKEN=replace-with-token\n');
+
+      const res = await harden({ targetPath: tmp.dir });
+      assert.deepEqual(res.tools, ['claude', 'cursor', 'codex']);
+      assert.ok(existsSync(path.join(tmp.dir, '.claude', 'settings.json')));
+      assert.ok(existsSync(path.join(tmp.dir, '.cursorignore')));
+
+      const settings = JSON.parse(
+        readFileSync(path.join(tmp.dir, '.claude', 'settings.json'), 'utf8'),
+      ) as { permissions: { deny: string[] } };
+      assert.ok(settings.permissions.deny.includes('Read(.env.hetzner)'));
+      assert.ok(settings.permissions.deny.includes('Edit(.env.hetzner)'));
+      assert.ok(settings.permissions.deny.includes('Read(.env.mail-credentials)'));
+      assert.ok(settings.permissions.deny.includes('Edit(.env.mail-credentials)'));
+      assert.ok(
+        !settings.permissions.deny.some((rule) => rule.includes('.env.example')),
+        '.env.example must remain readable',
+      );
+
+      // Idempotent on second run
+      const second = await harden({ targetPath: tmp.dir });
+      assert.ok(second.actions.every((a) => a.kind === 'noop'));
+    } finally {
+      tmp.cleanup();
+    }
+  });
 });
 
 describe('manageHook', () => {
@@ -513,6 +577,15 @@ describe('manageHook', () => {
       const installed = await manageHook({ targetPath: tmp.dir, action: 'install' });
       assert.equal(installed.status, 'installed');
       assert.ok(installed.hookPath && existsSync(installed.hookPath));
+      const installedContent = readFileSync(installed.hookPath, 'utf8');
+      assert.ok(
+        installedContent.includes('npm i -g @lostbee/agent-guard'),
+        'Hook fallback hint must reference scoped @lostbee/agent-guard package',
+      );
+      assert.ok(
+        !installedContent.includes("npm i -g agent-guard'"),
+        'Hook fallback hint must not reference unscoped agent-guard package',
+      );
 
       const statusAfter = await manageHook({ targetPath: tmp.dir, action: 'status' });
       assert.equal(statusAfter.status, 'installed');

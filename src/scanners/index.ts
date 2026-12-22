@@ -44,6 +44,7 @@ import {
 } from './git.js';
 import { parseJsonc, stripJsonComments } from './jsonc.js';
 import { scanShellHistory } from './shell-history.js';
+import { discoverTranscriptTargets, scanClaudeTranscripts } from './transcripts.js';
 import {
   analyzeEnvDrift,
   discoverGlobalTargets,
@@ -64,6 +65,8 @@ export {
   parseJsonc,
   discoverLocalTargets,
   discoverGlobalTargets,
+  discoverTranscriptTargets,
+  scanClaudeTranscripts,
   analyzeEnvDrift,
   resolveGitRoot,
   resolveGitDir,
@@ -102,6 +105,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function isExistingDirectory(dirPath: string): boolean {
   try {
     return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
   } catch {
     return false;
   }
@@ -435,8 +446,11 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
   const staged = Boolean(options.staged);
   const local = !staged;
   const globalMode = Boolean(options.global);
-  const shellHistory = Boolean(options.shellHistory);
+  const shouldScanShellHistory =
+    !staged && Boolean(options.shellHistory || (options.global && !options.noShellHistory));
   const gitHistory = Boolean(options.gitHistory);
+  const shouldScanTranscripts =
+    !staged && Boolean(options.transcripts || (options.global && !options.noTranscripts));
 
   const findings: Finding[] = [];
   const warnings: ScanWarning[] = [];
@@ -507,7 +521,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
     };
 
     const targets = discoverLocalTargets(rootPath, warnings, { allFiles: options.allFiles });
-    let hasLocalNonExampleEnv = false;
+    const localNonExampleEnvFiles: string[] = [];
 
     for (const target of targets) {
       const baseName = path.basename(target.absolutePath);
@@ -590,7 +604,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
               ruleName: hyg005.ruleName,
               provider: d.provider || hyg005.provider,
               category: 'config-hygiene',
-              severity: hyg005.severity,
+              severity: d.confidence === 'high' ? hyg005.severity : 'medium',
               confidence: d.confidence,
               file: target.displayPath,
               absolutePath: target.absolutePath,
@@ -612,7 +626,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
         }
 
         // Non-example .env file
-        hasLocalNonExampleEnv = true;
+        localNonExampleEnvFiles.push(target.displayPath);
         if (gitRoot && tracked) {
           findings.push({
             id: computeFindingId('AG-HYG-003', target.displayPath, target.displayPath, 0),
@@ -667,11 +681,19 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
     }
 
     // AG-HYG-004: Missing AI Agent .env Deny Protection
-    if (hasLocalNonExampleEnv) {
-      const hasClaudeDir = isExistingDirectory(path.join(rootPath, '.claude'));
-      const hasCursorDir = isExistingDirectory(path.join(rootPath, '.cursor'));
+    if (localNonExampleEnvFiles.length > 0) {
+      const hasClaudeMarker =
+        isExistingDirectory(path.join(rootPath, '.claude')) ||
+        isExistingFile(path.join(rootPath, 'CLAUDE.md')) ||
+        isExistingFile(path.join(rootPath, 'CLAUDE.local.md'));
+      const hasCursorMarker =
+        isExistingDirectory(path.join(rootPath, '.cursor')) ||
+        isExistingFile(path.join(rootPath, '.cursorrules'));
 
-      if (hasClaudeDir && !hasClaudeEnvDenyRules(rootPath)) {
+      const claudeProtected = hasClaudeEnvDenyRules(rootPath);
+      const cursorProtected = hasCursorEnvIgnore(rootPath);
+
+      if (hasClaudeMarker && !claudeProtected) {
         const settingsAbs = path.join(rootPath, '.claude', 'settings.json');
         findings.push({
           id: computeFindingId('AG-HYG-004', '.claude/settings.json', 'claude-env-deny', 0),
@@ -696,7 +718,7 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
         });
       }
 
-      if (hasCursorDir && !hasCursorEnvIgnore(rootPath)) {
+      if (hasCursorMarker && !cursorProtected) {
         const cursorIgnoreAbs = path.join(rootPath, '.cursorignore');
         findings.push({
           id: computeFindingId('AG-HYG-004', '.cursorignore', 'cursor-env-ignore', 0),
@@ -717,6 +739,35 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
           message:
             'A local .env file exists alongside .cursor/, but .cursorignore does not exclude .env files from AI indexing.',
           remediation: 'Run `agent-guard harden` to add `.env` rules to `.cursorignore`.',
+          autoFixable: false,
+        });
+      }
+
+      if (!hasClaudeMarker && !hasCursorMarker && !claudeProtected && !cursorProtected) {
+        const primaryEnv = localNonExampleEnvFiles[0]!;
+        const envList =
+          localNonExampleEnvFiles.length <= 3
+            ? localNonExampleEnvFiles.join(', ')
+            : `${localNonExampleEnvFiles.slice(0, 3).join(', ')} (+${localNonExampleEnvFiles.length - 3} more)`;
+        findings.push({
+          id: computeFindingId('AG-HYG-004', primaryEnv, 'ai-agent-env-deny', 0),
+          ruleId: 'AG-HYG-004',
+          ruleName: hyg004.ruleName,
+          provider: hyg004.provider,
+          category: 'config-hygiene',
+          severity: hyg004.severity,
+          confidence: 'high',
+          file: primaryEnv,
+          absolutePath: path.join(rootPath, primaryEnv),
+          sourceKind: 'env-file',
+          line: 1,
+          column: 1,
+          endColumn: 1,
+          maskedMatch: envList,
+          maskedSnippet: `${envList} readable by AI coding agents (no .claude/settings.json or .cursorignore rules)`,
+          message: `Local env file(s) (${envList}) exist with no AI agent deny/ignore protection (.claude/settings.json or .cursorignore); coding agents running in this repo can read them off disk.`,
+          remediation:
+            'Run `agent-guard harden` to add `.env` deny/ignore rules (`.claude/settings.json`, `.cursorignore`).',
           autoFixable: false,
         });
       }
@@ -789,8 +840,8 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
     filesSkipped += historyRes.filesSkipped;
   }
 
-  // 5. Shell history scanning (--shell-history)
-  if (shellHistory) {
+  // 5. Shell history scanning (--shell-history, or default with --global)
+  if (shouldScanShellHistory) {
     const shellRes = scanShellHistory({
       homeDir: options.homeDir,
       env: options.env,
@@ -800,6 +851,20 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
     warnings.push(...shellRes.warnings);
     filesScanned += shellRes.filesScanned;
     filesSkipped += shellRes.filesSkipped;
+  }
+
+  // 6. Claude Code transcript scanning (--transcripts, or default with --global)
+  if (shouldScanTranscripts) {
+    const transcriptRes = await scanClaudeTranscripts({
+      homeDir: options.homeDir,
+      env: options.env,
+      maxFiles: options.maxTranscriptFiles,
+      maxBytesPerFile: options.maxTranscriptBytesPerFile,
+    });
+    findings.push(...transcriptRes.findings);
+    warnings.push(...transcriptRes.warnings);
+    filesScanned += transcriptRes.filesScanned;
+    filesSkipped += transcriptRes.filesSkipped;
   }
 
   const dedupedFindings = deduplicateAndSortFindings(findings);
@@ -815,8 +880,9 @@ export async function scan(options: ScanOptions): Promise<ScanResult> {
       local,
       global: globalMode,
       staged,
-      shellHistory,
+      shellHistory: shouldScanShellHistory,
       gitHistory,
+      transcripts: shouldScanTranscripts,
     },
     findings: finalFindings,
     warnings,

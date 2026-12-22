@@ -7,10 +7,14 @@ Offline CLI, Git pre-commit hook, and GitHub Action that detects and automatical
 ## Quick Audit (10 seconds)
 
 ```sh
-# Once published to npm:
-npx agent-guard scan
+# Run directly via npx (zero install):
+npx @lostbee/agent-guard scan
 
-# Until published to npm, run directly from GitHub or a local build:
+# Or install globally:
+npm i -g @lostbee/agent-guard
+agent-guard scan
+
+# Or run directly from GitHub:
 npx github:LostBee/agent-guard scan
 ```
 
@@ -30,7 +34,7 @@ Verbatim output captured against a disposable repository containing a synthetic 
 ### `agent-guard scan . --no-color`
 
 ```text
-agent-guard v0.1.0 — offline AI agent secret & config audit
+agent-guard v0.2.1 — offline AI agent secret & config audit
 
 .claude/settings.local.json
   CRITICAL  L4:34   AG-CFG-001  Anthropic API / Claude Code OAuth Key hardcoded in Claude permissions.allow[0] (sk-ant-a...kQz).
@@ -61,7 +65,7 @@ Tip: 3 issues are auto-fixable. Run 'agent-guard fix --dry-run' to preview or 'a
 ### `agent-guard fix --dry-run --no-color`
 
 ```text
-agent-guard v0.1.0 — fix (dry-run)
+agent-guard v0.2.1 — fix (dry-run)
 
 [PLANNED] .claude/settings.local.json AG-CFG-001 (allowlist-remove) — Remove permissions.allow[0] containing hardcoded secret
   Before: Bash(curl -H "x-api-key: sk-ant-a...kQz" https://api.anthropic.com/v1/messages)
@@ -84,7 +88,7 @@ Dry-run: 3 fixes planned (0 files modified).
 ### `agent-guard harden --dry-run --no-color`
 
 ```text
-agent-guard v0.1.0 — harden (dry-run)
+agent-guard v0.2.1 — harden (dry-run)
 Tools: claude
 
 [UPDATE] .gitignore — Add 5 missing secret protection rule(s) to .gitignore
@@ -102,7 +106,8 @@ AI coding agents introduce credential leak surfaces that standard git-only secre
 1. **Approval allowlist persistence ([#113150](https://github.com/anthropics/claude-code/issues/113150), [#5544](https://github.com/anthropics/claude-code/issues/5544), [#13106](https://github.com/anthropics/claude-code/issues/13106)):** Clicking "Yes, and don't ask again" on a command that contains an inline key (`curl -H "x-api-key: ..."`, `ANTHROPIC_API_KEY=... npm test`) writes the raw command string into `.claude/settings.local.json` under `permissions.allow`.
 2. **Hardcoded MCP configs:** `.mcp.json`, `.claude/mcp.json`, `~/.claude.json`, `.cursor/mcp.json`, `.windsurf/mcp.json`, `.vscode/mcp.json`, and `claude_desktop_config.json` routinely store literal tokens inside `mcpServers.*.env`, `args`, `headers`, or `url` instead of environment variable references (`${VAR}` or `${env:VAR}`).
 3. **`.gitignore` does not stop local agent reads:** Putting `.env` in `.gitignore` keeps it out of commits, not out of the context window. Without explicit deny/ignore rules in `.claude/settings.json`, `.cursorignore`, or `.codeiumignore`, agents can still read `.env` files directly off disk.
-4. **Shell history credential leaks:** One-off CLI flags (`--token`, `--api-key`, `Authorization: Bearer ...`) persist in Bash, Zsh, Fish, and Windows PowerShell `PSReadLine` history files outside any repository.
+4. **Shell history credential leaks:** One-off CLI flags (`--token`, `--api-key`, `Authorization: Bearer ...`) persist in Bash (including macOS Apple Terminal's `~/.bash_sessions/` files), Zsh (including `$ZDOTDIR/.zsh_history` / `~/.zsh_history` and macOS Apple Terminal's per-session `~/.zsh_sessions/` files), Fish, and Windows PowerShell `PSReadLine` history files outside any repository.
+5. **Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`, [`#95680`](https://github.com/anthropics/claude-code/issues/95680)):** Keys pasted into chat or returned by tool calls persist in plaintext JSONL transcript files and reload on session resume.
 
 ## How It Compares
 
@@ -110,13 +115,14 @@ AI coding agents introduce credential leak surfaces that standard git-only secre
 
 | Capability | `agent-guard` | Gitleaks / TruffleHog | `.gitignore` |
 | :--- | :--- | :--- | :--- |
-| Primary focus | AI coding agent configs, MCP, `.env` hygiene, shell history | Full-repo & git history secret scanning | Excluding files from git tracking |
+| Primary focus | AI coding agent configs, MCP, Claude session transcripts, `.env` hygiene, shell history | Full-repo & git history secret scanning | Excluding files from git tracking |
 | Parses `.claude/settings*.json` allowlists (#113150 / #5544) | Yes (`AG-CFG-001`) | Text/regex only | No |
 | Parses MCP `env`, `args`, `headers`, `url` (with JSONC support) | Yes (`AG-CFG-002`) | Text/regex only | No |
 | Detects missing agent `.env` deny rules | Yes (`AG-HYG-004`) | No | No |
 | Automated remediation (out-of-tree backups, tool-aware `${VAR}` / `${env:VAR}`) | Yes (`fix`) | No | No |
 | Proactive agent guardrails (`.claude`, `.cursor`, `.windsurf`, `.codex`) | Yes (`harden`) | No | No |
-| Shell history scanning (Bash/Zsh/Fish/PowerShell) | Yes (`--shell-history`) | No | No |
+| Shell history scanning (Bash/`~/.bash_sessions/`/Zsh/`~/.zsh_sessions/`/Fish/PowerShell) | Yes (`--shell-history` / `--global`) | No | No |
+| Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`) | Yes (`--transcripts` / `--global`) | No | No |
 | Broad enterprise rule catalog & live verification | 23 secret + 8 config/hygiene rules, offline only | Hundreds of rules; TruffleHog supports live verification | N/A |
 
 Use `agent-guard` for AI-agent config auditing, local remediation, and deny-rule guardrails. Pair it with Gitleaks or TruffleHog in CI if you need full-repository historical scanning across arbitrary source files and hundreds of SaaS token formats.
@@ -137,10 +143,14 @@ By default, `scan` targets AI agent configs and `.env` files for fast, low-noise
 
 | Flag | Description |
 | :--- | :--- |
-| `-g, --global` | Also scan global user configs (`~/.claude`, `~/.claude.json`, `~/.cursor`, `~/.codex`, `~/.windsurf`, Claude Desktop) |
+| `-g, --global` | Also scan global user configs (`~/.claude`, `~/.claude.json`, `~/.cursor`, `~/.codex`, `~/.windsurf`, Claude Desktop), Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`, unless `--no-transcripts`), and shell history (unless `--no-shell-history`) |
+| `--transcripts` | Scan Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`) alongside the local scan without requiring `--global`. Mutually exclusive with `--no-transcripts` and `--staged` |
+| `--no-transcripts` | Skip Claude Code session transcripts during `--global`. Mutually exclusive with `--transcripts` |
+| `--max-transcripts <n\|all>` | Limit Claude Code session transcripts scanned to the `<n>` most recent files, or `all` for no limit (default: `all`) |
 | `--staged` | Scan all git staged files from the index (used by pre-commit hooks) |
 | `--all-files` | Scan all non-binary repository files instead of only AI agent configs & `.env` files |
-| `--shell-history` | Also scan Bash, Zsh, Fish, and PowerShell `PSReadLine` history (reads last 1 MiB tail for large files) |
+| `--shell-history` | Also scan Bash (including macOS `~/.bash_sessions/*.history` / `*.historynew`), Zsh (`$ZDOTDIR/.zsh_history` / `~/.zsh_history`, plus macOS `~/.zsh_sessions/*.history` / `*.historynew` and `$SHELL_SESSION_DIR`), Fish, and PowerShell `PSReadLine` history (reads last 1 MiB tail for large files, deduped per file; repeated secrets across files are grouped in terminal output while `--json` and `--sarif` retain every per-file finding). Mutually exclusive with `--no-shell-history` and `--staged` |
+| `--no-shell-history` | Skip shell history scanning during `--global`. Mutually exclusive with `--shell-history` |
 | `--git-history` | Also scan recent git commits touching AI config and `.env` files |
 | `--max-commits <n>` | Max commits for `--git-history` (default: `50`) |
 | `--json` | Output structured JSON (`ScanResult`). Mutually exclusive with `--sarif` |
@@ -198,14 +208,15 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
 ### Scan Targets
 
 - **Local repository (default):** `.claude/` (`settings.local.json`, `settings.json`, `mcp.json`, `*.json`, and `hooks/**`, `commands/**`, `agents/**`), `CLAUDE.md`, `CLAUDE.local.md`, `.cursor/` (`mcp.json`, `*.json`, `rules/**`), `.cursorrules`, `.codex/` (`config.toml`, `*.json`, `*.env*`), `AGENTS.md`, `.windsurf/` (`mcp.json`, `rules/**`, `*.json`), `.windsurfrules`, `.mcp.json`, `mcp.json`, `.vscode/mcp.json`, `.github/copilot-instructions.md`, and `.env` / `.env.*` (root and depth `<= 2`).
-  - Properly gitignored `.env` files are not flagged line-by-line as secret leaks; instead, `AG-HYG-004` warns if `.claude/` or `.cursor/` lacks `.env` deny/ignore protection.
+  - Properly gitignored `.env*` files are not flagged line-by-line as secret leaks; instead, `AG-HYG-004` warns if the repo lacks AI agent `.env` deny/ignore protection (`.claude/settings.json` / `.cursorignore`).
   - Git-tracked `.env` files trigger `AG-HYG-003` (`critical`) and are scanned line by line.
   - `.env.example` / `.env.sample` / `.env.template` are scanned for real-looking values (`AG-HYG-005`).
 - **Full repository (`--all-files`):** Scans all non-binary files in the repository in addition to AI-config and `.env` checks.
-- **Global (`--global`):** `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.claude.json` (including `projects.*.mcpServers`), `~/.cursor/mcp.json`, `~/.cursor/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json` (checked for permissive POSIX modes via `AG-HYG-006`), `~/.codeium/windsurf/mcp_config.json`, `~/.windsurf/mcp.json`, and Claude Desktop `claude_desktop_config.json` on Windows (`%APPDATA%\Claude\`), macOS (`~/Library/Application Support/Claude/`), and Linux (`$XDG_CONFIG_HOME/Claude/` or `~/.config/Claude/`).
+- **Global (`--global`):** `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.claude.json` (including `projects.*.mcpServers`), `~/.cursor/mcp.json`, `~/.cursor/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json` (checked for permissive POSIX modes via `AG-HYG-006`), `~/.codeium/windsurf/mcp_config.json`, `~/.windsurf/mcp.json`, and Claude Desktop `claude_desktop_config.json` on Windows (`%APPDATA%\Claude\`), macOS (`~/Library/Application Support/Claude/`), and Linux (`$XDG_CONFIG_HOME/Claude/` or `~/.config/Claude/`). Also includes Claude Code session transcripts (unless `--no-transcripts`) and shell history (unless `--no-shell-history`).
+- **Claude Code session transcripts (`--transcripts` / `--global`):** `~/.claude/projects/**/*.jsonl` (including `subagents/*.jsonl`, plus `$CLAUDE_CONFIG_DIR/projects` if set) — streamed line-by-line across whole files by default (no 10 MiB tail limit or 200-file default cap; pass `--max-transcripts <n>` to cap to the most recent `<n>` sessions), skipping base64 image blocks, deduplicated per file, grouped across files in terminal output (`--json` and `--sarif` retain every per-file finding), and scan-only (never auto-edited).
 - **Staged (`--staged`):** Scans all staged files directly from the git index (`git show :<path>`) so unstaged working-tree changes do not interfere with pre-commit checks.
 - **Git history (`--git-history`):** Scans added lines in recent commits touching AI config and `.env` files (up to `--max-commits`, default `50`).
-- **Shell history (`--shell-history`):** Bash (`$HISTFILE` or `~/.bash_history`), Zsh (`~/.zsh_history`), Fish (`$XDG_DATA_HOME/fish/fish_history` or `~/.local/share/fish/fish_history`), and PowerShell `PSReadLine` (`ConsoleHost_history.txt` on Windows/macOS/Linux).
+- **Shell history (`--shell-history` / `--global`):** Bash (`$HISTFILE` or `~/.bash_history`, plus macOS Apple Terminal's `~/.bash_sessions/*.history` / `*.historynew` and `$SHELL_SESSION_DIR`), Zsh (`$ZDOTDIR/.zsh_history` or `~/.zsh_history`, plus macOS Apple Terminal's `$ZDOTDIR/.zsh_sessions/` / `~/.zsh_sessions/*.history` / `*.historynew` and `$SHELL_SESSION_DIR`, capped at the 500 most recent session files), Fish (`$XDG_DATA_HOME/fish/fish_history` or `~/.local/share/fish/fish_history`), and PowerShell `PSReadLine` (`ConsoleHost_history.txt` on Windows/macOS/Linux). Repeated secrets across multiple shell-history files are grouped in terminal output (`--json` and `--sarif` retain every per-file finding).
 
 ### Rule Coverage (23 Secret Rules + 8 Config/Hygiene Rules)
 
@@ -216,8 +227,8 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
   - `AG-HYG-001`: `.claude/settings.local.json` tracked in git
   - `AG-HYG-002`: `.claude/settings.local.json` exists in a git repo and is not gitignored
   - `AG-HYG-003`: Non-example `.env` file tracked in git
-  - `AG-HYG-004`: `.env` exists alongside `.claude/` or `.cursor/` without deny/ignore protection
-  - `AG-HYG-005`: Real-looking secret inside `.env.example` / `.env.sample` / `.env.template`
+  - `AG-HYG-004`: Local `.env*` file(s) exist without AI agent deny/ignore protection (`.claude/settings.json` / `.cursorignore`)
+  - `AG-HYG-005`: Real-looking secret inside `.env.example` / `.env.sample` / `.env.template` (`high` for known provider/structural secret formats; `medium` for generic heuristic matches)
   - `AG-HYG-006`: `~/.codex/auth.json` has overly permissive POSIX file permissions (group/other readable)
 
 ## False-Positive Controls
@@ -234,7 +245,7 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
 
 - **Inline ignore comment:** Add `agent-guard:ignore` (or `agent-guard-ignore`) anywhere on a line to suppress all detections on that line.
 - **Env var & template references:** Values starting with `$`, `${`, `{{`, `process.env.`, `os.environ`, `import.meta.env`, `Deno.env`, `%...%`, or wrapped in `<...>` are ignored.
-- **Placeholder suppression:** Common placeholders (`example`, `sample`, `dummy`, `fake`, `mock`, `placeholder`, `your-key`, `changeme`, `redacted`, `xxxx`, etc.) and low-entropy tokens are suppressed even when prefixed like a real key.
+- **Placeholder suppression:** Common placeholders (`example`, `sample`, `dummy`, `fake`, `mock`, `placeholder`, `changeme`, `redacted`, `xxxx`, plus word-level signals like `replace`, `insert`, `here`, `your`, `set-me`, etc.), low-entropy tokens, and uniform-case alphabetic kebab/snake-case slugs (for generic rules) are suppressed.
 - **Non-secret formats:** UUIDs, bare 40/64-char hex commit SHAs/digests (for generic rules), Subresource Integrity hashes (`sha256-...`), and `data:` URIs are ignored.
 - **Span deduplication:** When a provider-specific rule and a generic rule match the same span, only the higher-priority match is reported.
 
@@ -242,7 +253,7 @@ Manages a git `pre-commit` hook that runs `agent-guard scan --staged`. Resolves 
 
 Uses the composite action defined in [`action.yml`](action.yml). Available inputs: `path` (default `.`), `fail-on` (default `high`), `sarif-file` (default `''`), and `git-history` (default `'false'`).
 
-Pin security actions to an immutable release tag (`@v0.1.1`) or a full commit SHA rather than a moving branch like `@main`, so upstream branch changes cannot silently alter what executes in CI with access to your repository.
+Pin security actions to an immutable release tag (`@v0.2.1`) or a full commit SHA rather than a moving branch like `@main`, so upstream branch changes cannot silently alter what executes in CI with access to your repository.
 
 ```yaml
 name: agent-guard
@@ -267,7 +278,7 @@ jobs:
         id: guard
         continue-on-error: true
         # Prefer pinning to a full commit SHA in high-security repos
-        uses: LostBee/agent-guard@v0.1.1
+        uses: LostBee/agent-guard@v0.2.1
         with:
           path: '.'
           fail-on: 'high'
@@ -291,7 +302,9 @@ jobs:
 | :---: | :--- |
 | `0` | Clean scan (no findings `>= --fail-on`), successful `fix`/`harden`/`hook`, or `--help`/`--version` |
 | `1` | `scan` found at least one issue meeting or exceeding `--fail-on` |
-| `2` | Invalid CLI usage/unknown flag, missing target path, `--json` + `--sarif` together, hook `conflict` without `--force`, `hook` run outside a git repo, or non-interactive `fix` without `--yes`/`--dry-run` |
+| `2` | Invalid CLI usage/unknown flag, missing target path, mutually exclusive flags (`--json` + `--sarif`, `--transcripts` + `--no-transcripts`/`--staged`, `--shell-history` + `--no-shell-history`/`--staged`), hook `conflict` without `--force`, `hook` run outside a git repo, or non-interactive `fix` without `--yes`/`--dry-run` |
+
+> **Note:** `scan --global` includes Claude Code session transcripts and shell history by default, so it can exit `1` on findings in those files. Scripts running `scan --global` that only want config checks can pass `--no-transcripts --no-shell-history`.
 
 ## Security & Privacy Guarantees
 
